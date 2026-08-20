@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>SecureLine — Encrypted Video Call</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self' https: wss:; img-src 'self' data:; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
@@ -176,7 +177,7 @@
 
   <div class="topbar">
     <div class="brand"><span class="dot"></span>SecureLine</div>
-    <div class="badge"><span class="pulse"></span>DTLS-SRTP ENCRYPTED</div>
+    <div class="badge"><span class="pulse"></span>ENCRYPTED · KEY-LOCKED</div>
   </div>
 
   <!-- LANDING -->
@@ -195,13 +196,16 @@
 
       <button class="btn btn-primary" id="createCallBtn">Start a secure call</button>
 
-      <div class="divider">OR JOIN WITH A CODE</div>
+      <div class="divider">OR JOIN A CALL</div>
       <div class="join-row">
-        <input type="text" id="joinCodeInput" placeholder="paste room code" autocomplete="off">
-        <button class="btn btn-ghost" style="width:auto; margin-top:0;" id="joinCodeBtn">Join</button>
+        <input type="text" id="roomIdInput" placeholder="Room ID" autocomplete="off">
+        <input type="text" id="keyInput" placeholder="Security Key" autocomplete="off">
       </div>
+      <button class="btn btn-ghost" id="joinCodeBtn" style="margin-top:10px;">Join call</button>
+      <p class="note" id="prefillHint" style="margin-top:8px; display:none; color:var(--secure);">Link se Room ID aur Key mil gayi hain — "Join call" dabayen jab aap tayyar hon.</p>
+      <p class="note" id="joinTip" style="margin-top:8px;">Tip: agar aapke paas poora invite link hai, to wo Room ID waale box mein paste kar dein — dono field khud bhar jayenge.</p>
 
-      <p class="note">Video/audio seedha aapke browser aur doosre insaan ke browser ke beech travel karta hai (peer-to-peer), WebRTC ke built-in encryption ke saath. Yeh site sirf connection jodne ke liye ek chhota sa signal bhejti hai — actual call kabhi kisi server se hokar nahi guzarti.</p>
+      <p class="note">Har link ke saath ek unique 64-bit random security key judi hoti hai. Jab tak koi is exact key ke saath link na khole, aapki call unhein answer hi nahi karti — chahe wo room ID guess bhi kar lein. Video/audio seedha do browsers ke beech peer-to-peer travel karta hai, WebRTC ke built-in encryption ke saath.</p>
     </div>
   </div>
 
@@ -212,8 +216,19 @@
       <p class="sub" style="margin-bottom:0;">Yeh link share karein — jo bhi isay khole ga, seedha aapse connect ho jayega.</p>
       <div class="link-box">
         <input type="text" id="shareLink" readonly>
-        <button class="copy-btn" id="copyBtn">Copy</button>
+        <button class="copy-btn" id="copyBtn">Copy link</button>
       </div>
+      <div style="display:flex; gap:10px;">
+        <div class="link-box" style="flex:1;">
+          <input type="text" id="shareRoom" readonly>
+          <button class="copy-btn" id="copyRoomBtn">Copy</button>
+        </div>
+        <div class="link-box" style="flex:1;">
+          <input type="text" id="shareKey" readonly>
+          <button class="copy-btn" id="copyKeyBtn">Copy</button>
+        </div>
+      </div>
+      <p class="note" style="text-align:left; margin-top:14px;">Upar wala poora link sabse aasan hai — jo isay kholega wo seedha join ho jayega. Agar link kaam na kare, to neeche waala Room ID aur Key doosre insaan ko alag se bhej dein, wo unhein "Join a call" waale form mein daal dein.</p>
       <div class="status-line"><span class="spinner"></span>Waiting for someone to join…</div>
     </div>
   </div>
@@ -242,11 +257,13 @@
   let localStream = null;
   let currentCall = null;
 
-  function showWaiting(roomCode){
+  function showWaiting(roomCode, key){
     landing.style.display = 'none';
     waiting.classList.add('active');
-    const url = `${location.origin}${location.pathname}?room=${roomCode}`;
+    const url = `${location.origin}${location.pathname}?room=${roomCode}&key=${key}`;
     document.getElementById('shareLink').value = url;
+    document.getElementById('shareRoom').value = roomCode;
+    document.getElementById('shareKey').value = key;
   }
 
   function showCallScreen(){
@@ -278,33 +295,64 @@
     call.on('error', endCall);
   }
 
-  function randomRoomCode(){
-    return Math.random().toString(36).slice(2, 8);
+  // Cryptographically secure random hex string. bytes=8 -> 64 bits of entropy.
+  function secureRandomHex(bytes){
+    const arr = new Uint8Array(bytes);
+    crypto.getRandomValues(arr);
+    return Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
   }
 
+  // Strip anything that isn't a-z/0-9/- so codes/keys can never inject into the peer ID or DOM.
+  function sanitizeToken(str){
+    return (str || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 64);
+  }
+
+  let expectedKey = null;      // host: the key a caller must present
+  let failedAttempts = 0;
+  const MAX_FAILED_ATTEMPTS = 5;
+
   async function startCall(){
-    const roomCode = randomRoomCode();
+    const roomCode = sanitizeToken(secureRandomHex(8));   // 64-bit room id
+    expectedKey = sanitizeToken(secureRandomHex(8));      // 64-bit access key
     peer = new Peer('secline-' + roomCode);
     peer.on('open', async () => {
       await getLocalStream();
-      showWaiting(roomCode);
+      showWaiting(roomCode, expectedKey);
     });
     peer.on('call', async call => {
-      call.answer(localStream);
-      wireCallEvents(call);
+      const presentedKey = sanitizeToken(call.metadata && call.metadata.key);
+      if(presentedKey && presentedKey === expectedKey){
+        failedAttempts = 0;
+        call.answer(localStream);
+        wireCallEvents(call);
+      } else {
+        // Wrong or missing key: never answer, never expose the stream.
+        call.close();
+        failedAttempts++;
+        if(failedAttempts >= MAX_FAILED_ATTEMPTS){
+          // Too many bad attempts against this room — kill it so it can't be brute-forced further.
+          alert('Multiple invalid join attempts detected. This room has been closed for safety. Start a new call to get a fresh link.');
+          endCall();
+        }
+      }
     });
     peer.on('error', err => alert('Connection error: ' + err.type));
   }
 
-  async function joinCall(roomCode){
-    roomCode = roomCode.trim().replace(/^secline-/, '');
-    if(!roomCode) return;
+  async function joinCall(roomCode, key){
+    roomCode = sanitizeToken(roomCode);
+    key = sanitizeToken(key);
+    if(!roomCode || !key){
+      alert('Yeh link poora nahi hai — room code ya security key missing hai. Poora link paste karein.');
+      goToLanding();
+      return;
+    }
     peer = new Peer();
     peer.on('open', async () => {
       await getLocalStream();
       remotePlaceholder.textContent = 'Connecting…';
       showCallScreen();
-      const call = peer.call('secline-' + roomCode, localStream);
+      const call = peer.call('secline-' + roomCode, localStream, { metadata: { key } });
       wireCallEvents(call);
     });
     peer.on('error', err => alert('Connection error: ' + err.type));
@@ -315,23 +363,52 @@
     if(localStream) localStream.getTracks().forEach(t => t.stop());
     if(peer) peer.destroy();
     currentCall = null; peer = null; localStream = null;
+    expectedKey = null; failedAttempts = 0;
     goToLanding();
     history.replaceState(null, '', location.pathname);
   }
 
+  function parseRoomAndKey(input){
+    input = (input || '').trim();
+    try{
+      // If they pasted a full URL, pull room+key from its query string.
+      const asUrl = new URL(input, location.href);
+      const room = asUrl.searchParams.get('room');
+      const key = asUrl.searchParams.get('key');
+      if(room && key) return { room, key };
+    }catch(e){ /* not a URL, fall through */ }
+    return { room: null, key: null };
+  }
+
   document.getElementById('createCallBtn').onclick = startCall;
   document.getElementById('joinCodeBtn').onclick = () => {
-    const v = document.getElementById('joinCodeInput').value;
-    if(v) joinCall(v);
+    const room = document.getElementById('roomIdInput').value;
+    const key = document.getElementById('keyInput').value;
+    if(room && key) joinCall(room, key);
+    else alert('Room ID aur Security Key dono daalna zaroori hai.');
   };
-  document.getElementById('copyBtn').onclick = () => {
-    const input = document.getElementById('shareLink');
+  document.getElementById('copyBtn').onclick = () => copyField('shareLink', 'copyBtn');
+  document.getElementById('copyRoomBtn').onclick = () => copyField('shareRoom', 'copyRoomBtn');
+  document.getElementById('copyKeyBtn').onclick = () => copyField('shareKey', 'copyKeyBtn');
+
+  function copyField(fieldId, btnId){
+    const input = document.getElementById(fieldId);
     input.select();
     navigator.clipboard.writeText(input.value);
-    const btn = document.getElementById('copyBtn');
+    const btn = document.getElementById(btnId);
+    const original = btn.textContent;
     btn.textContent = 'Copied!';
-    setTimeout(() => btn.textContent = 'Copy', 1500);
-  };
+    setTimeout(() => btn.textContent = original, 1500);
+  }
+
+  // If the Room ID box gets a full link pasted into it, auto-split it into both fields.
+  document.getElementById('roomIdInput').addEventListener('input', function(){
+    const { room, key } = parseRoomAndKey(this.value);
+    if(room && key){
+      this.value = room;
+      document.getElementById('keyInput').value = key;
+    }
+  });
   document.getElementById('hangupBtn').onclick = endCall;
 
   document.getElementById('micBtn').onclick = function(){
@@ -352,7 +429,15 @@
   window.addEventListener('load', () => {
     const params = new URLSearchParams(location.search);
     const room = params.get('room');
-    if(room) joinCall(room);
+    const key = params.get('key');
+    if(room && key){
+      // Don't auto-connect. Pre-fill the join form and let the user confirm.
+      document.getElementById('roomIdInput').value = sanitizeToken(room);
+      document.getElementById('keyInput').value = sanitizeToken(key);
+      document.getElementById('roomIdInput').focus();
+      document.getElementById('prefillHint').style.display = 'block';
+      document.getElementById('joinTip').style.display = 'none';
+    }
   });
 </script>
 </body>
